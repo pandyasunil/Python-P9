@@ -8,7 +8,150 @@ import webbrowser
 import os
 import subprocess
 import pyautogui
+import sounddevice as sd
+import numpy as np
+from io import BytesIO
+from PIL import Image, ImageDraw, ImageTk
+import cv2
+import mediapipe as mp
 
+# Global variables for camera detection
+face_detected = False
+camera_enabled = True
+hand_gesture_enabled = True
+
+
+# Audio configuration for Windows native input
+SAMPLE_RATE = 16000
+CHANNELS = 1
+CHUNK_SIZE = 1024
+
+# 📷 Camera-based face detection
+def camera_face_detector():
+    """Detects when user is in front of camera and auto-activates assistant"""
+    global face_detected, camera_enabled
+    
+    try:
+        # Load cascade classifier for face detection
+        face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+        )
+        
+        # Open camera
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            update_display("❌ Camera not found or not accessible")
+            return
+        
+        update_display("✓ Camera initialized for face detection")
+        
+        last_activation = time.time()
+        activation_cooldown = 5  # Wait 5 seconds before re-activating
+        
+        while camera_enabled:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            
+            # Resize frame for faster processing
+            small_frame = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
+            gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+            
+            # Detect faces
+            faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+            
+            if len(faces) > 0:
+                if not face_detected:
+                    face_detected = True
+                    current_time = time.time()
+                    
+                    # Auto-activate assistant when face detected
+                    if current_time - last_activation > activation_cooldown:
+                        update_display("[CAMERA] Welcome! Face detected - starting assistant...")
+                        speak("Welcome back! I'm listening for your commands now.")
+                        indicator.config(text="👤 AUTO ACTIVATED", fg="#FF6600")
+                        root.update()
+                        
+                        # Start listening for commands
+                        assistant_loop()
+                        last_activation = current_time
+                    else:
+                        update_display("[CAMERA] Face detected - say 'Sunil' or wait for auto-activation")
+                        indicator.config(text="👤 FACE DETECTED", fg="#FFAA00")
+                        root.update()
+            else:
+                if face_detected:
+                    face_detected = False
+                    update_display("[CAMERA] No face detected - entering standby")
+                    indicator.config(text="● STANDBY", fg="#00FF00")
+                    root.update()
+        
+        cap.release()
+    except Exception as e:
+        update_display(f"Camera error: {e}")
+        camera_enabled = False
+
+# 👋 Hand gesture detection for "bye" command
+def hand_gesture_detector():
+    """Detects waving hand gesture to close application"""
+    global hand_gesture_enabled
+    
+    try:
+        from mediapipe import solutions as mp_solutions
+        from mediapipe.framework.formats import landmark_pb2
+        
+        mp_hands = mp_solutions.hands
+        mp_drawing = mp_solutions.drawing_utils
+        
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            return
+        
+        with mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=1,
+            min_detection_confidence=0.7
+        ) as hands:
+            wave_counter = 0
+            last_x = None
+            
+            while hand_gesture_enabled and cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    continue
+                
+                frame = cv2.flip(frame, 1)
+                h, w, c = frame.shape
+                results = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                
+                if results.multi_hand_landmarks:
+                    for hand_landmarks in results.multi_hand_landmarks:
+                        # Get wrist position (first landmark)
+                        wrist = hand_landmarks.landmark[0]
+                        current_x = wrist.x
+                        
+                        # Detect left-right waving motion
+                        if last_x is not None:
+                            # If hand moves significantly left/right = wave detected
+                            if abs(current_x - last_x) > 0.15:
+                                wave_counter += 1
+                                
+                                # If wave motion detected multiple times = bye gesture
+                                if wave_counter >= 3:
+                                    update_display("[GESTURE] Bye wave detected! Closing application...")
+                                    speak("Goodbye! See you soon!")
+                                    time.sleep(1)
+                                    root.quit()
+                                    return
+                        
+                        last_x = current_x
+                else:
+                    wave_counter = 0
+                    last_x = None
+        
+        cap.release()
+    except Exception as e:
+        pass
 
 # 🔊 Text-to-speech
 def speak(text):
@@ -24,21 +167,43 @@ def update_display(text):
     output_box.config(state=tk.DISABLED)
     output_box.see(tk.END)
 
-# 🎧 Listen for voice input
+# 🎧 Listen for voice input using Windows native audio
 def listen():
     recognizer = sr.Recognizer()
-    with sr.Microphone() as source:
-        update_display("Listening...")
-        audio = recognizer.listen(source)
+    recognizer.energy_threshold = 1500  # Increased sensitivity (lower = more sensitive)
+    recognizer.dynamic_energy_threshold = True
+    
+    try:
+        update_display("Listening... (speak now)")
+        # Record audio using sounddevice (Windows native)
+        print("Recording audio...", flush=True)
+        audio_data = sd.rec(int(SAMPLE_RATE * 15), samplerate=SAMPLE_RATE, 
+                           channels=CHANNELS, dtype=np.int16)
+        sd.wait()  # Wait for recording to finish
+        
+        # Convert to AudioData format for Google Speech API
+        audio_bytes = audio_data.tobytes()
+        audio = sr.AudioData(audio_bytes, SAMPLE_RATE, 2)
+        
+    except Exception as e:
+        update_display(f"❌ Microphone error: {e}")
+        speak("Microphone not available.")
+        update_status(error=True)
+        return ""
+    
     try:
         command = recognizer.recognize_google(audio)
-        update_display(f"You said: {command}")
+        update_display(f"✓ You said: {command}")
         return command.lower()
     except sr.UnknownValueError:
+        update_display("❌ Could not understand audio")
         speak("Sorry, I didn't catch that.")
+        update_status(error=True)
         return ""
-    except sr.RequestError:
-        speak("Speech service is down.")
+    except sr.RequestError as e:
+        update_display(f"❌ Speech API error: {e}")
+        speak("Speech service is down. Check internet connection.")
+        update_status(error=True)
         return ""
 
 def play_music():
@@ -49,12 +214,18 @@ def play_music():
     except:
         return "Couldn't open your music folder."
  
-import asyncio
-from winsdk.windows.devices import radios
-
-#bluetooth turn off defination 
+# Bluetooth control - optional dependency
+try:
+    import asyncio
+    from winsdk.windows.devices import radios
+    BLUETOOTH_AVAILABLE = True
+except ImportError:
+    BLUETOOTH_AVAILABLE = False
 
 def turn_off_bluetooth():
+    if not BLUETOOTH_AVAILABLE:
+        speak("Bluetooth control not available. Please install winsdk.")
+        return
     async def bluetooth_power(turn_on):
         all_radios = await radios.Radio.get_radios_async()
         for this_radio in all_radios:
@@ -64,12 +235,10 @@ def turn_off_bluetooth():
                 )
     asyncio.run(bluetooth_power(False))
 
-import asyncio
-from winsdk.windows.devices import radios
-
-#bluetooth turn on defination 
-
 def turn_on_bluetooth():
+    if not BLUETOOTH_AVAILABLE:
+        speak("Bluetooth control not available. Please install winsdk.")
+        return
     async def bluetooth_power(turn_on):
         all_radios = await radios.Radio.get_radios_async()
         for this_radio in all_radios:
@@ -93,18 +262,7 @@ def turn_on_bluetooth():
                 # )
     # asyncio.run(bluetooth_power())
 
-# wifi turn on off fun defination 
-from pywifi import ControlPeripheral
-
-# def turn_off_wifi():
-        # ControlPeripheral().disable()
-    # speak("Wi-Fi has been turned off.")
-
-# def turn_on_wifi():
-    # ControlPeripheral().enable()
-    # speak("Wi-Fi has been turned on.")
- 
-
+# Wi-Fi control using netsh (Windows native command)
 def turn_off_wifi():
     subprocess.run("netsh interface set interface 'Wi-Fi' disabled", shell=True)
 
@@ -123,6 +281,15 @@ def decrease_volume():
 
 def lock_pc():
     subprocess.call(["rundll32.exe", "user32.dll,LockWorkStation"])
+
+#unlock pc
+
+def unlock_pc():
+    speak("Unlocking your computer. Please enter your credentials on the lock screen.")
+    # Sends a key press to bring up login (Ctrl+Alt+Del then Escape)
+    pyautogui.hotkey('ctrl', 'alt', 'delete')
+    time.sleep(1)
+    pyautogui.press('esc')
 
 #youtube control : open it and click on voice butoon
 
@@ -171,10 +338,10 @@ def handle_command(command):
     elif "turn on bluetooth" in command:
         turn_on_bluetooth()
         speak("Bluetooth has been turned on.")   
-    elif "turn off Wi-Fi" in command:
+    elif "turn off wifi" in command or "turn off wi-fi" in command:
         turn_off_wifi()
         speak("wifi has been turned off.")   
-    elif "turn on Wi-Fi" in command:
+    elif "turn on wifi" in command or "turn on wi-fi" in command:
         turn_on_wifi()
         speak("wifi has been turned on.")
     elif "increase volume" in command:
@@ -185,7 +352,10 @@ def handle_command(command):
         speak("Volume decreased.")   
     elif "lock pc" in command:
         lock_pc()
-        speak("Locking your computer now.")        
+        speak("Locking your computer now.")
+    elif "unlock pc" in command:
+        unlock_pc()
+        speak("Unlocking your computer.")        
     elif "exit" in command or "stop" in command or "bye" in command or "ok" in command or "Thank u" in command or "Thanks" in command: 
         speak("Goodbye!")
         return False
@@ -200,17 +370,29 @@ def assistant_loop():
         if not handle_command(command):
             break
 
-# 🕵️ Wake word listener
+# 🕵️ Wake word listener using Windows native audio
 def wake_word_listener():
     recognizer = sr.Recognizer()
-    with sr.Microphone() as source:
+    recognizer.energy_threshold = 1500  # Increased sensitivity (lower = more sensitive)
+    recognizer.dynamic_energy_threshold = True
+    
+    try:
+        update_display("Microphone ready. Waiting for wake word 'Sunil'...")
         while True:
-            update_display("Waiting for wake word...")
-            audio = recognizer.listen(source)
             try:
+                # Record 10 seconds of audio using sounddevice
+                print("Recording for wake word detection...", flush=True)
+                audio_data = sd.rec(int(SAMPLE_RATE * 10), samplerate=SAMPLE_RATE, 
+                                   channels=CHANNELS, dtype=np.int16)
+                sd.wait()
+                
+                # Convert to AudioData
+                audio_bytes = audio_data.tobytes()
+                audio = sr.AudioData(audio_bytes, SAMPLE_RATE, 2)
+                
                 trigger = recognizer.recognize_google(audio).lower()
                 update_display(f"Heard: {trigger}")
-                if "hey pandya" in trigger:
+                if "sunil" in trigger:
                     speak("I'm listening...")
                     assistant_loop()
                     break
@@ -219,21 +401,80 @@ def wake_word_listener():
             except sr.RequestError:
                 speak("Wake word service is down.")
                 time.sleep(2)
+    except sr.RequestError as e:
+        update_display(f"Microphone initialization error: {e}")
+        speak("Could not initialize microphone.")
 
 # 🚀 Launch assistant in background thread
 def start_assistant():
+    # Start camera face detection in background
+    threading.Thread(target=camera_face_detector, daemon=True).start()
+    # Start hand gesture detection for "bye" command
+    threading.Thread(target=hand_gesture_detector, daemon=True).start()
+    # Start voice wake word listener
     threading.Thread(target=wake_word_listener, daemon=True).start()
 
 # 🖼️ GUI Setup
 root = tk.Tk()
-root.title("Pandya Assistant")
-root.geometry("500x400")
+root.title("Sunil - AI Voice Assistant")
+root.geometry("700x600")
+root.configure(bg="#1a1a1a")
 
-output_box = tk.Text(root, wrap=tk.WORD, font=("Consolas", 12), bg="#f0f0f0")
-output_box.pack(expand=True, fill=tk.BOTH)
+# Top header frame with robot image and status
+header_frame = tk.Frame(root, bg="#222222", height=120)
+header_frame.pack(side=tk.TOP, fill=tk.X)
+header_frame.pack_propagate(False)
+
+# Status frame with listening indicator
+status_frame = tk.Frame(header_frame, bg="#222222")
+status_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+# Title label
+title_label = tk.Label(status_frame, text="Sunil Assistant", font=("Arial", 18, "bold"), 
+                       fg="#00FF00", bg="#222222")
+title_label.pack(pady=5)
+
+# Listening indicator light
+indicator = tk.Label(status_frame, text="● STANDBY", font=("Consolas", 12, "bold"), 
+                     fg="#00FF00", bg="#222222")
+indicator.pack(pady=5)
+
+# Output text box with dark theme
+output_box = tk.Text(root, wrap=tk.WORD, font=("Consolas", 10), bg="#1a1a1a", 
+                     fg="#00FF00", insertbackground="#00FF00")
+output_box.pack(expand=True, fill=tk.BOTH, padx=10, pady=10)
 output_box.config(state=tk.DISABLED)
 
+# Function to update listening status with error handling
+def update_status(listening=False, error=False):
+    if error:
+        # Error state - red with exclamation mark
+        indicator.config(text="⚠️ ERROR", fg="#FF6600")
+        root.update()
+        time.sleep(2)  # Show error for 2 seconds
+        indicator.config(text="● STANDBY", fg="#00FF00")
+    elif listening:
+        # Listening state - red microphone
+        indicator.config(text="🎙️ LISTENING...", fg="#FF0000")
+    else:
+        # Standby state - green
+        indicator.config(text="● STANDBY", fg="#00FF00")
+    root.update()
+
+# Modify listen() to show status
+original_listen = listen
+def listen_with_indicator():
+    update_status(listening=True)
+    result = original_listen()
+    if result == "":  # Empty result means error already signaled
+        pass
+    else:
+        update_status(listening=False)
+    return result
+
+listen = listen_with_indicator
+
 # 🟢 Start assistant after GUI loads
-root.after(1000, lambda: [speak("Assistant is ready. Say 'Hey Pandya' to begin."), start_assistant()])
+root.after(1000, lambda: [speak("Assistant is ready. Say 'Sunil' to begin."), start_assistant()])
 
 root.mainloop()
